@@ -340,7 +340,7 @@ async def lifespan(app: FastAPI):
     stop_event = threading.Event()
     threads: list[threading.Thread] = []
     for idx in range(max(1, settings.runner_concurrency)):
-        consumer_name = f"{CONSUMER_NAME}-{idx+1}"
+        consumer_name = f"{settings.runner_id}-{CONSUMER_NAME}-{idx+1}"
         thread = threading.Thread(target=worker_loop, args=(stop_event, consumer_name), daemon=True)
         thread.start()
         threads.append(thread)

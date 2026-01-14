@@ -4,7 +4,7 @@ Full-stack coding problem runner built with FastAPI + Next.js + Postgres + Redis
 
 ## Services
 - `api` (FastAPI): CRUD and submission endpoints on port 8000.
-- `runner` (Python worker): Executes submissions from Redis queue and writes verdicts back to Postgres.
+- `runner` (Python worker): Executes submissions from Redis queue and writes verdicts back to Postgres. No host port is exposed; scale horizontally with `docker compose up --scale runner=3` (unique consumer IDs per instance).
 - `web` (Next.js 16 + TypeScript): UI with problems list/detail, Monaco editor, and live verdict polling on port 3000.
 
 ## Quick start (Docker)
@@ -39,4 +39,3 @@ The Next.js app proxies `/api/*` to the `api` service inside Docker; if running 
 - `apps/web` — Next.js app router UI (pnpm, Tailwind, shadcn/ui, React Query)
 - `infra/docker-compose.yml` — service definitions
 - `Makefile` — common commands
-
