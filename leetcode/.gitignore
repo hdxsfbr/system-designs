@@ -12,3 +12,7 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+apps/web/.next/
+apps/web/node_modules/
+apps/web/.turbo/
+apps/web/.pnpm-store/

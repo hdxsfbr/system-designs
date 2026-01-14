@@ -82,6 +82,7 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
                 "                        'failing_test_index': idx,",
                 "                        'expected': truncate(expected),",
                 "                        'got': truncate(actual),",
+                "                        'input': truncate(args),",
                 "                    })",
                 "                    break",
                 "    except Exception:",

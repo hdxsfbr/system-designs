@@ -1,5 +1,8 @@
 up:
-	docker compose -f infra/docker-compose.yml up --build
+	docker compose -f infra/docker-compose.yml up --build api runner web
+
+web:
+	docker compose -f infra/docker-compose.yml up --build web
 
 down:
 	docker compose -f infra/docker-compose.yml down
