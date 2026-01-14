@@ -1,10 +1,14 @@
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from .db import check_database
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from .db import check_database, get_session
+from .models import Problem
 from .redis_client import check_redis
+from .schemas import PaginatedProblemsResponse, ProblemDetail, ProblemListItem
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,4 +41,48 @@ async def readiness() -> JSONResponse:
     return JSONResponse(
         {"postgres": "ok" if db_ok else "error", "redis": "ok" if redis_ok else "error"},
         status_code=status_code,
+    )
+
+
+@app.get("/problems", response_model=PaginatedProblemsResponse)
+def list_problems(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    session: Session = Depends(get_session),
+) -> PaginatedProblemsResponse:
+    offset = (page - 1) * limit
+    total = session.execute(select(func.count()).select_from(Problem)).scalar_one()
+    results = (
+        session.execute(
+            select(Problem).order_by(Problem.created_at).offset(offset).limit(limit)
+        )
+        .scalars()
+        .all()
+    )
+    items = [ProblemListItem.model_validate(result) for result in results]
+    return PaginatedProblemsResponse(total=total, page=page, limit=limit, items=items)
+
+
+@app.get("/problems/{slug}", response_model=ProblemDetail)
+def get_problem_detail(
+    slug: str,
+    language: str = Query("python"),
+    session: Session = Depends(get_session),
+) -> ProblemDetail:
+    problem = session.execute(select(Problem).where(Problem.slug == slug)).scalar_one_or_none()
+    if problem is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Problem not found")
+
+    stubs = problem.stubs or {}
+    if language not in stubs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Stub for requested language is not available"
+        )
+
+    return ProblemDetail(
+        slug=problem.slug,
+        title=problem.title,
+        difficulty=problem.difficulty,
+        statement_md=problem.statement_md,
+        stub=stubs[language],
     )
