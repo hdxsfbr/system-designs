@@ -22,5 +22,7 @@ services:
       - ../.env
     volumes:
       - ../apps/runner:/app
+      - /tmp:/tmp
+      - /var/run/docker.sock:/var/run/docker.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"

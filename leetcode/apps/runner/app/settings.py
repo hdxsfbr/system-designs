@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     redis_url: str
+    database_url: str
 
     model_config = SettingsConfigDict(env_prefix="", env_file=None, extra="ignore")
 

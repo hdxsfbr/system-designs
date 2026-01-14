@@ -1,4 +1,5 @@
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
@@ -6,9 +7,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from .db import check_database, get_session
-from .models import Problem
-from .redis_client import check_redis
-from .schemas import PaginatedProblemsResponse, ProblemDetail, ProblemListItem
+from .models import Problem, Submission
+from .redis_client import STREAM_NAME, check_redis, get_redis_client
+from .schemas import (
+    PaginatedProblemsResponse,
+    ProblemDetail,
+    ProblemListItem,
+    SubmissionCreate,
+    SubmissionResponse,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,3 +93,40 @@ def get_problem_detail(
         statement_md=problem.statement_md,
         stub=stubs[language],
     )
+
+
+@app.post("/problems/{slug}/submit", response_model=SubmissionResponse, status_code=status.HTTP_201_CREATED)
+def submit_solution(
+    slug: str,
+    payload: SubmissionCreate,
+    session: Session = Depends(get_session),
+) -> SubmissionResponse:
+    problem = session.execute(select(Problem).where(Problem.slug == slug)).scalar_one_or_none()
+    if problem is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Problem not found")
+
+    if payload.language.lower() != "python":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only python submissions are supported")
+
+    submission = Submission(
+        problem_id=problem.id,
+        language="python",
+        code=payload.code,
+        status="queued",
+    )
+    session.add(submission)
+    session.commit()
+    session.refresh(submission)
+
+    client = get_redis_client()
+    client.xadd(STREAM_NAME, {"submission_id": str(submission.id)})
+
+    return SubmissionResponse.model_validate(submission)
+
+
+@app.get("/submissions/{submission_id}", response_model=SubmissionResponse)
+def get_submission(submission_id: uuid.UUID, session: Session = Depends(get_session)) -> SubmissionResponse:
+    submission = session.get(Submission, submission_id)
+    if submission is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found")
+    return SubmissionResponse.model_validate(submission)

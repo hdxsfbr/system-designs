@@ -1,4 +1,6 @@
 from typing import Any
+from uuid import UUID
+from datetime import datetime
 from pydantic import BaseModel, Field
 
 
@@ -25,3 +27,23 @@ class PaginatedProblemsResponse(BaseModel):
     page: int
     limit: int
     items: list[ProblemListItem]
+
+
+class SubmissionCreate(BaseModel):
+    language: str
+    code: str
+
+
+class SubmissionResponse(BaseModel):
+    id: UUID
+    problem_id: UUID
+    language: str
+    code: str
+    status: str
+    verdict: str | None
+    runtime_ms: int | None
+    stdout: str | None
+    stderr: str | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

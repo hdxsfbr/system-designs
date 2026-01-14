@@ -9,6 +9,8 @@ dependencies = [
     "redis",
     "fastapi",
     "uvicorn[standard]",
+    "sqlalchemy",
+    "psycopg[binary]",
 ]
 
 [build-system]

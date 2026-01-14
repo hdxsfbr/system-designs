@@ -3,6 +3,7 @@ from redis import Redis
 from .settings import get_settings
 
 logger = logging.getLogger("api.redis")
+STREAM_NAME = "submission_jobs"
 _redis_client: Redis | None = None
 
 

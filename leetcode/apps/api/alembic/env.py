@@ -4,7 +4,7 @@ from logging.config import fileConfig
 from sqlalchemy import create_engine
 from alembic import context
 from app.db import Base
-from app.models import Problem  # noqa: F401 - ensure models are imported for metadata
+from app import models  # noqa: F401 - ensure models are imported for metadata
 from app.settings import get_settings
 
 config = context.config
