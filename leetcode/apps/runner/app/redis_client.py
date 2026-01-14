@@ -5,8 +5,9 @@ from .settings import get_settings
 
 logger = logging.getLogger("runner.redis")
 STREAM_NAME = "submission_jobs"
+DLQ_STREAM_NAME = "submission_jobs_dlq"
 GROUP_NAME = "runner-group"
-CONSUMER_NAME = "runner-1"
+CONSUMER_NAME = "runner"
 _redis_client: Redis | None = None
 
 

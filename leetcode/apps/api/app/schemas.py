@@ -44,6 +44,10 @@ class SubmissionResponse(BaseModel):
     runtime_ms: int | None
     stdout: str | None
     stderr: str | None
+    attempt_count: int
+    last_error: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
     created_at: datetime
 
     model_config = {"from_attributes": True}

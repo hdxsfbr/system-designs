@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from .db import check_database, get_session
 from .models import Problem, Submission
-from .redis_client import STREAM_NAME, check_redis, get_redis_client
+from .redis_client import DLQ_STREAM_NAME, STREAM_NAME, check_redis, get_redis_client
 from .schemas import (
     PaginatedProblemsResponse,
     ProblemDetail,
@@ -130,3 +130,20 @@ def get_submission(submission_id: uuid.UUID, session: Session = Depends(get_sess
     if submission is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found")
     return SubmissionResponse.model_validate(submission)
+
+
+@app.get("/admin/dlq")
+def get_dlq(limit: int = Query(50, ge=1, le=200)) -> dict[str, list[dict[str, str | int | None]]]:
+    client = get_redis_client()
+    entries = client.xrevrange(DLQ_STREAM_NAME, count=limit)
+    items: list[dict[str, str | int | None]] = []
+    for entry_id, data in entries:
+        items.append(
+            {
+                "id": entry_id,
+                "submission_id": data.get("submission_id"),
+                "reason": data.get("reason"),
+                "attempt_count": int(data.get("attempt_count", 0)) if data.get("attempt_count") is not None else None,
+            }
+        )
+    return {"items": items}

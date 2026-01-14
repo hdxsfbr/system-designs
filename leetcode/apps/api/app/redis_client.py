@@ -4,6 +4,7 @@ from .settings import get_settings
 
 logger = logging.getLogger("api.redis")
 STREAM_NAME = "submission_jobs"
+DLQ_STREAM_NAME = "submission_jobs_dlq"
 _redis_client: Redis | None = None
 
 

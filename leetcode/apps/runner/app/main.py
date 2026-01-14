@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 import uuid
@@ -21,10 +22,15 @@ from .redis_client import (
     CONSUMER_NAME,
     GROUP_NAME,
     STREAM_NAME,
+    DLQ_STREAM_NAME,
     check_redis,
     ensure_consumer_group,
     get_redis_client,
 )
+from .settings import get_settings
+
+MAX_ATTEMPTS = 3
+STALE_AFTER = timedelta(minutes=2)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +56,10 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
                 "from contextlib import redirect_stdout, redirect_stderr",
                 "from io import StringIO",
                 "",
+                "def truncate(val, max_len=500):",
+                "    text = json.dumps(val, default=str)",
+                "    return (text[:max_len] + '...') if len(text) > max_len else text",
+                "",
                 "def main():",
                 "    result = {'verdict': 'AC', 'stdout': '', 'stderr': '', 'runtime_ms': 0}",
                 "    start = time.perf_counter()",
@@ -62,18 +72,24 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
                 "        mod = importlib.import_module('user_code')",
                 "        func = getattr(mod, entrypoint)",
                 "        with redirect_stdout(buf_out), redirect_stderr(buf_err):",
-                "            for test in tests:",
+                "            for idx, test in enumerate(tests):",
                 "                args = test.get('input', [])",
                 "                expected = test.get('output')",
                 "                actual = func(*args)",
                 "                if actual != expected:",
                 "                    result['verdict'] = 'WA'",
+                "                    result['stderr'] = json.dumps({",
+                "                        'failing_test_index': idx,",
+                "                        'expected': truncate(expected),",
+                "                        'got': truncate(actual),",
+                "                    })",
                 "                    break",
                 "    except Exception:",
                 "        result['verdict'] = 'RE'",
                 "        buf_err.write(traceback.format_exc())",
+                "    if not result.get('stderr'):",
+                "        result['stderr'] = buf_err.getvalue()",
                 "    result['stdout'] = buf_out.getvalue()",
-                "    result['stderr'] = buf_err.getvalue()",
                 "    result['runtime_ms'] = int((time.perf_counter() - start) * 1000)",
                 "    print(json.dumps(result))",
                 "",
@@ -98,6 +114,13 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
         "1",
         "--memory",
         "256m",
+        "--pids-limit",
+        "128",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
         "-v",
@@ -110,12 +133,7 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
     ]
 
     if docker_bin is None:
-        return {
-            "verdict": "RE",
-            "stdout": "",
-            "stderr": "docker binary not found in runner container",
-            "runtime_ms": None,
-        }
+        raise RuntimeError("docker binary not found in runner container")
 
     try:
         completed = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
@@ -133,6 +151,9 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
             "runtime_ms": None,
         }
 
+    if completed.returncode != 0 and not stdout:
+        raise RuntimeError(stderr or "sandbox process failed without output")
+
     try:
         parsed = json.loads(stdout.splitlines()[-1])
         if "stdout" not in parsed:
@@ -145,7 +166,10 @@ def run_submission_in_sandbox(problem: Problem, submission: Submission, tmp_dir:
 
 
 def process_message(
-    redis_client: Redis, session_factory: sessionmaker, message_id: str, payload: dict[str, Any]
+    redis_client: Redis,
+    session_factory: sessionmaker,
+    message_id: str,
+    payload: dict[str, Any],
 ) -> None:
     submission_id_raw = payload.get("submission_id")
     if not submission_id_raw:
@@ -160,14 +184,39 @@ def process_message(
         redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
         return
 
-    session: Session
-    session = session_factory()
+    session: Session = session_factory()
     try:
         submission = session.get(Submission, submission_uuid)
         if submission is None:
             logger.warning("Submission %s not found; acknowledging message %s", submission_uuid, message_id)
             redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
             return
+
+        now = datetime.now(timezone.utc)
+
+        if (submission.attempt_count or 0) >= MAX_ATTEMPTS and submission.status != "done":
+            submission.status = "done"
+            submission.verdict = submission.verdict or "RE"
+            submission.finished_at = now
+            submission.last_error = submission.last_error or "max attempts reached"
+            session.commit()
+            redis_client.xadd(
+                DLQ_STREAM_NAME,
+                {
+                    "submission_id": str(submission.id),
+                    "reason": "max_attempts",
+                    "attempt_count": submission.attempt_count or 0,
+                },
+            )
+            redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
+            logger.warning("Submission %s reached max attempts; sent to DLQ", submission_uuid)
+            return
+
+        if submission.status == "running" and submission.started_at and submission.started_at < now - STALE_AFTER:
+            submission.status = "queued"
+            submission.started_at = None
+            submission.last_error = "stale run detected; requeued"
+            session.commit()
 
         if submission.status == "done":
             logger.info("Submission %s already done; acknowledging message %s", submission_uuid, message_id)
@@ -181,39 +230,90 @@ def process_message(
             submission.status = "done"
             submission.verdict = "RE"
             submission.stderr = "Missing judge specification"
+            submission.finished_at = now
+            submission.last_error = "missing judge_spec"
             session.commit()
+            redis_client.xadd(
+                DLQ_STREAM_NAME,
+                {"submission_id": str(submission.id), "reason": "missing_judge_spec", "attempt_count": submission.attempt_count or 0},
+            )
             redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
             logger.warning("Missing judge_spec for submission %s", submission_uuid)
             return
 
         submission.status = "running"
+        submission.started_at = now
+        submission.finished_at = None
+        submission.attempt_count = (submission.attempt_count or 0) + 1
+        submission.last_error = None
         session.commit()
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            result = run_submission_in_sandbox(problem, submission, Path(tmp_dir))
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                result = run_submission_in_sandbox(problem, submission, Path(tmp_dir))
 
-        submission.status = "done"
-        submission.verdict = result.get("verdict")
-        submission.runtime_ms = result.get("runtime_ms")
-        submission.stdout = result.get("stdout")
-        submission.stderr = result.get("stderr")
-        session.commit()
-        logger.info("Processed submission %s verdict=%s", submission_uuid, submission.verdict)
-    except Exception:
-        logger.exception("Failed processing submission %s", submission_id_raw)
+            submission.status = "done"
+            submission.verdict = result.get("verdict")
+            submission.runtime_ms = result.get("runtime_ms")
+            submission.stdout = result.get("stdout")
+            submission.stderr = result.get("stderr")
+            submission.finished_at = datetime.now(timezone.utc)
+            session.commit()
+            logger.info("Processed submission %s verdict=%s", submission_uuid, submission.verdict)
+            if submission.last_error or submission.verdict == "RE":
+                redis_client.xadd(
+                    DLQ_STREAM_NAME,
+                    {
+                        "submission_id": str(submission.id),
+                        "reason": submission.last_error or submission.stderr or "runtime_error",
+                        "attempt_count": submission.attempt_count or 0,
+                    },
+                )
+            redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
+        except Exception as exc:
+            session.rollback()
+            submission = session.get(Submission, submission_uuid)
+            if submission is None:
+                redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
+                return
+
+            submission.last_error = str(exc)
+            if (submission.attempt_count or 0) < MAX_ATTEMPTS:
+                submission.status = "queued"
+                submission.started_at = None
+                submission.finished_at = None
+                session.commit()
+                redis_client.xadd(STREAM_NAME, {"submission_id": str(submission.id)})
+                redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
+                logger.exception("Retrying submission %s after error", submission_uuid)
+            else:
+                submission.status = "done"
+                submission.verdict = "RE"
+                submission.finished_at = datetime.now(timezone.utc)
+                submission.stderr = (submission.stderr or "") + f"\n{submission.last_error}"
+                session.commit()
+                redis_client.xadd(
+                    DLQ_STREAM_NAME,
+                    {
+                        "submission_id": str(submission.id),
+                        "reason": submission.last_error,
+                        "attempt_count": submission.attempt_count or 0,
+                    },
+                )
+                redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
+                logger.exception("Max attempts reached for submission %s", submission_uuid)
     finally:
-        redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
         session.close()
 
 
-def worker_loop(stop_event: threading.Event) -> None:
+def worker_loop(stop_event: threading.Event, consumer_name: str) -> None:
     redis_client = get_redis_client()
     session_factory = get_session_factory()
     while not stop_event.is_set():
         try:
             messages = redis_client.xreadgroup(
                 groupname=GROUP_NAME,
-                consumername=CONSUMER_NAME,
+                consumername=consumer_name,
                 streams={STREAM_NAME: ">"},
                 count=1,
                 block=5000,
@@ -225,7 +325,7 @@ def worker_loop(stop_event: threading.Event) -> None:
                 for message_id, fields in entries:
                     process_message(redis_client, session_factory, message_id, fields)
         except Exception:
-            logger.exception("Worker loop error")
+            logger.exception("Worker loop error [consumer=%s]", consumer_name)
             time.sleep(1)
 
 
@@ -235,14 +335,20 @@ async def lifespan(app: FastAPI):
     redis_ok = await run_in_threadpool(check_redis)
     logger.info("Startup Redis connectivity: %s", redis_ok)
     ensure_consumer_group()
+    settings = get_settings()
     stop_event = threading.Event()
-    worker_thread = threading.Thread(target=worker_loop, args=(stop_event,), daemon=True)
-    worker_thread.start()
+    threads: list[threading.Thread] = []
+    for idx in range(max(1, settings.runner_concurrency)):
+        consumer_name = f"{CONSUMER_NAME}-{idx+1}"
+        thread = threading.Thread(target=worker_loop, args=(stop_event, consumer_name), daemon=True)
+        thread.start()
+        threads.append(thread)
     app.state.worker_stop_event = stop_event
-    app.state.worker_thread = worker_thread
+    app.state.worker_threads = threads
     yield
     stop_event.set()
-    worker_thread.join(timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
 
 
 app = FastAPI(lifespan=lifespan)
